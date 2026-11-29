@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tinkerfall Yard — a physics sandbox</title>
+<style>
+  :root { --panel: #17303e; --panel2: #1f4254; --ink: #f4f8f5; --muted: #b8cdc2; --accent: #ffd94d; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #0e2230; color: var(--ink); font: 15px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  .wrap { max-width: 1460px; margin: 0 auto; padding: 12px 14px 18px; }
+  header { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 16px; margin-bottom: 10px; }
+  h1 { font-size: 1.55rem; margin: 0; letter-spacing: 0.02em; }
+  h1 .yard { color: var(--accent); }
+  .sub { color: var(--muted); margin: 0; flex: 1 1 260px; }
+  .controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  button, select { background: var(--panel2); color: var(--ink); border: 1px solid #35607a; border-radius: 8px; padding: 7px 11px; font: inherit; cursor: pointer; }
+  button:hover, select:hover { background: #28536e; }
+  button:focus-visible, select:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+  label.check { display: inline-flex; gap: 6px; align-items: center; color: var(--muted); cursor: pointer; }
+  .layout { display: flex; gap: 12px; align-items: stretch; }
+  aside { width: 196px; flex: 0 0 196px; background: var(--panel); border-radius: 12px; padding: 12px; display: flex; flex-direction: column; gap: 8px; }
+  aside h2 { font-size: 0.82rem; text-transform: uppercase; letter-spacing: 0.12em; color: var(--muted); margin: 8px 0 2px; }
+  aside h2:first-child { margin-top: 0; }
+  #toolbar, #presets { display: flex; flex-direction: column; gap: 6px; }
+  .tool, .preset { text-align: left; display: flex; align-items: center; gap: 9px; padding: 8px 10px; }
+  .tool.active { background: var(--accent); color: #17303e; border-color: var(--accent); font-weight: 700; }
+  .swatch { width: 16px; height: 16px; border-radius: 4px; flex: 0 0 16px; border: 2px solid rgba(0,0,0,0.35); background: #888; }
+  .sw-wood { background: #d9a45b; } .sw-steel { background: #9fb4c4; } .sw-rubber { background: #e5534b; border-radius: 50%; }
+  .sw-tire { background: #2b2f36; border-radius: 50%; border-color: #f2c94c; } .sw-tnt { background: #d93a2b; }
+  .sw-balloon { background: #f278b8; border-radius: 50%; } .sw-barrel { background: #4f9db8; } .sw-tool { background: #35607a; }
+  #btn-launch { background: #b7352e; border-color: #e5534b; font-weight: 700; }
+  #btn-launch:hover { background: #d93a2b; }
+  main { flex: 1 1 auto; min-width: 0; }
+  canvas { display: block; width: 100%; aspect-ratio: 16 / 9; border-radius: 12px; border: 2px solid #35607a; background: #7ec8e8; touch-action: none; cursor: crosshair; }
+  #goal-text { color: var(--accent); font-weight: 600; margin: 10px 2px 2px; }
+  #hint { color: var(--muted); margin: 2px; }
+  .keys { color: var(--muted); font-size: 0.9rem; margin-top: 8px; }
+  kbd { background: var(--panel2); border: 1px solid #35607a; border-radius: 5px; padding: 0 6px; color: var(--ink); }
+  #status { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+  @media (max-width: 820px) {
+    .layout { flex-direction: column; }
+    aside { width: auto; flex: none; }
+    #toolbar, #presets { flex-direction: row; flex-wrap: wrap; }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>Tinkerfall <span class="yard">Yard</span></h1>
+    <p class="sub">A physics sandbox: stack, bridge, weld a cart, light the TNT, watch it all fall down — then build it better.</p>
+    <div class="controls">
+      <label>Challenge
+        <select id="challenge" aria-label="Challenge"></select>
+      </label>
+      <label>Gravity
+        <select id="gravity" aria-label="Gravity"></select>
+      </label>
+      <button id="btn-pause" type="button">Pause</button>
+      <button id="btn-reset" type="button">Reset</button>
+      <button id="btn-clear" type="button">Clear yard</button>
+      <button id="btn-undo" type="button">Undo</button>
+      <button id="btn-redo" type="button">Redo</button>
+      <button id="btn-save" type="button">Save</button>
+      <button id="btn-load" type="button">Load</button>
+      <button id="btn-sound" type="button">Sound: on</button>
+      <label class="check"><input type="checkbox" id="slowmo"> Slow-mo</label>
+    </div>
+  </header>
+
+  <div class="layout">
+    <aside aria-label="Build toolbar">
+      <h2>Build / spawn toolbar</h2>
+      <div id="toolbar"></div>
+      <h2>One-click builds</h2>
+      <div id="presets"></div>
+      <button id="btn-launch" type="button">Launch! (L)</button>
+      <h2>How to play</h2>
+      <p id="hint">Drag parts, throw them, click TNT to light it.</p>
+    </aside>
+
+    <main>
+      <canvas id="game" width="1280" height="720" aria-label="Tinkerfall Yard physics sandbox canvas"></canvas>
+      <p id="goal-text"></p>
+      <p class="keys">
+        <kbd>1</kbd>–<kbd>9</kbd> tools · <kbd>R</kbd>/<kbd>Q</kbd>/<kbd>E</kbd> or wheel rotate · <kbd>G</kbd> grid snap ·
+        <kbd>A</kbd>/<kbd>D</kbd> drive welded wheels · <kbd>L</kbd> launch · <kbd>X</kbd> blast at cursor ·
+        <kbd>F</kbd> pin · <kbd>Del</kbd> erase · right-click erase · <kbd>Ctrl+Z</kbd> undo · <kbd>P</kbd> pause
+      </p>
+    </main>
+  </div>
+  <p id="status" role="status" aria-live="polite"></p>
+</div>
+<script type="module" src="./src/main.js"></script>
+</body>
+</html>
