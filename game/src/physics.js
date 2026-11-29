@@ -1,408 +1,372 @@
-// A small 2D rigid-body engine written for the yard: circles and oriented boxes,
-// gravity, friction, restitution, sleeping, rod/rope/weld joints and explosions.
-// No browser, no drawing — pure maths, so it can be smoke-tested in Node.
-//
-// Bodies carry position (centre), velocity, angle and spin. Contacts are found with
-// SAT for box/box and closest-point for circle/box, then resolved with sequential
-// impulses plus positional correction. That is enough for honest stacking, rolling,
-// bridging and collapsing without an external engine.
-
-import { PHYSICS } from './config.js';
+// Tinkerfall Yard — rigid-body engine (v2 rewrite).
+// Circles + oriented boxes, SAT contacts, sequential impulses, friction,
+// restitution, sleeping, weld/rope/pin joints, radial explosions.
+// Pure maths, no DOM — Node-testable.
+import { STEP, SUBSTEPS, ITERATIONS, SLOP, POS_CORRECT, SLEEP_SPEED, SLEEP_ANG, SLEEP_TIME, WAKE_SPEED } from './config.js';
 
 let nextId = 1;
 
-export function createBody(opts) {
+export function makeBody(opts) {
   const shape = opts.shape || 'box';
-  const w = opts.w || 40;
-  const h = opts.h || 40;
-  const r = opts.r || 20;
-  const density = opts.density ?? 1;
-  const area = shape === 'circle' ? Math.PI * r * r : w * h;
-  const mass = Math.max(0.05, (area / 2500) * density);
-  const inertia = shape === 'circle'
-    ? 0.5 * mass * r * r
-    : (mass * (w * w + h * h)) / 12;
-  const isStatic = !!opts.isStatic;
+  const density = opts.density === undefined ? 1 : opts.density;
+  const fixed = !!opts.fixed || density <= 0;
+  let mass = 0, inertia = 0;
+  if (shape === 'circle') {
+    mass = Math.PI * opts.r * opts.r * density / 1000;
+    inertia = 0.5 * mass * opts.r * opts.r;
+  } else {
+    mass = opts.w * opts.h * density / 1000;
+    inertia = mass * (opts.w * opts.w + opts.h * opts.h) / 12;
+  }
+  if (fixed) { mass = 0; inertia = 0; }
   return {
     id: nextId++,
-    kind: opts.kind || 'crate',
-    material: opts.material || 'wood',
+    kind: opts.kind || 'part',
     shape,
-    x: opts.x || 0,
-    y: opts.y || 0,
-    vx: opts.vx || 0,
-    vy: opts.vy || 0,
-    angle: opts.angle || 0,
-    va: opts.va || 0,
-    w, h, r,
-    mass: isStatic ? Infinity : mass,
-    invMass: isStatic ? 0 : 1 / mass,
-    invI: isStatic ? 0 : 1 / Math.max(1, inertia),
-    friction: opts.friction ?? 0.6,
-    restitution: opts.restitution ?? 0.1,
-    isStatic,
-    pinned: !!opts.pinned,
-    sleeping: false,
-    sleepTimer: 0,
-    buoyancy: opts.buoyancy ?? 1,
-    motor: !!opts.motor,
-    explosive: !!opts.explosive,
-    fuse: -1,               // seconds left when lit, -1 = unlit
-    target: !!opts.target,  // gold demolition target
-    goalBall: !!opts.goalBall,
-    label: opts.label || '',
-    hitFlash: 0,
+    x: opts.x || 0, y: opts.y || 0,
+    vx: 0, vy: 0,
+    angle: opts.angle || 0, av: 0,
+    w: opts.w || 0, h: opts.h || 0, r: opts.r || 0,
+    invMass: mass > 0 ? 1 / mass : 0,
+    invI: inertia > 0 ? 1 / inertia : 0,
+    friction: opts.friction === undefined ? 0.5 : opts.friction,
+    rest: opts.rest === undefined ? 0.05 : opts.rest,
+    color: opts.color || '#888',
+    motor: !!opts.motor, tnt: !!opts.tnt, balloon: !!opts.balloon,
+    gold: !!opts.gold, isStatic: fixed,
+    asleep: false, sleepTimer: 0,
+    fuse: -1, // seconds until TNT boom; -1 = unlit
+    cos: 1, sin: 0,
   };
 }
 
-export function wake(body) {
-  body.sleeping = false;
-  body.sleepTimer = 0;
-}
+export function syncTrig(b) { b.cos = Math.cos(b.angle); b.sin = Math.sin(b.angle); }
 
-function corners(b) {
-  const c = Math.cos(b.angle), s = Math.sin(b.angle);
+export function corners(b) {
   const hw = b.w / 2, hh = b.h / 2;
-  return [
-    [b.x + (-hw) * c - (-hh) * s, b.y + (-hw) * s + (-hh) * c],
-    [b.x + hw * c - (-hh) * s, b.y + hw * s + (-hh) * c],
-    [b.x + hw * c - hh * s, b.y + hw * s + hh * c],
-    [b.x + (-hw) * c - hh * s, b.y + (-hw) * s + hh * c],
-  ];
+  const pts = [[-hw, -hh], [hw, -hh], [hw, hh], [-hw, hh]];
+  return pts.map(([lx, ly]) => [b.x + lx * b.cos - ly * b.sin, b.y + lx * b.sin + ly * b.cos]);
 }
 
-function pointInBody(b, x, y) {
-  const dx = x - b.x, dy = y - b.y;
-  if (b.shape === 'circle') return dx * dx + dy * dy <= b.r * b.r;
-  const c = Math.cos(-b.angle), s = Math.sin(-b.angle);
-  const lx = dx * c - dy * s, ly = dx * s + dy * c;
+export function aabb(b) {
+  if (b.shape === 'circle') return [b.x - b.r, b.y - b.r, b.x + b.r, b.y + b.r];
+  const cs = corners(b);
+  let x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9;
+  for (const [x, y] of cs) { x0 = Math.min(x0, x); y0 = Math.min(y0, y); x1 = Math.max(x1, x); y1 = Math.max(y1, y); }
+  return [x0, y0, x1, y1];
+}
+
+export function containsPoint(b, px, py) {
+  if (b.shape === 'circle') { const dx = px - b.x, dy = py - b.y; return dx * dx + dy * dy <= b.r * b.r; }
+  const dx = px - b.x, dy = py - b.y;
+  const lx = dx * b.cos + dy * b.sin, ly = -dx * b.sin + dy * b.cos;
   return Math.abs(lx) <= b.w / 2 && Math.abs(ly) <= b.h / 2;
 }
 
-export function pickBody(bodies, x, y) {
-  for (let i = bodies.length - 1; i >= 0; i--) {
-    const b = bodies[i];
-    if (!b.isStatic && pointInBody(b, x, y)) return b;
-  }
-  return null;
+function localPoint(b, wx, wy) {
+  const dx = wx - b.x, dy = wy - b.y;
+  return [dx * b.cos + dy * b.sin, -dx * b.sin + dy * b.cos];
+}
+function worldPoint(b, lx, ly) {
+  return [b.x + lx * b.cos - ly * b.sin, b.y + lx * b.sin + ly * b.cos];
 }
 
-/** Does a not-yet-placed part (centre x,y, angle) overlap anything solid? For the ghost preview. */
-export function overlapsAny(bodies, ghost) {
-  const probe = createBody({ ...ghost, isStatic: false });
-  for (const b of bodies) {
-    if (collide(probe, b)) return true;
-  }
-  return false;
-}
-
-function collideCircleCircle(a, b) {
+function contactCircleCircle(a, b) {
   const dx = b.x - a.x, dy = b.y - a.y;
-  const dist = Math.hypot(dx, dy);
-  const min = a.r + b.r;
-  if (dist >= min || dist === 0) return null;
-  return { nx: dx / dist, ny: dy / dist, depth: min - dist, px: a.x + (dx / dist) * a.r, py: a.y + (dy / dist) * a.r };
+  const dist = Math.hypot(dx, dy), sum = a.r + b.r;
+  if (dist >= sum || dist === 0) return null;
+  const nx = dx / dist, ny = dy / dist;
+  return { a, b, nx, ny, depth: sum - dist, px: a.x + nx * a.r, py: a.y + ny * a.r };
 }
 
-function collideCircleBox(circle, box, flip) {
-  const c = Math.cos(-box.angle), s = Math.sin(-box.angle);
-  const dx = circle.x - box.x, dy = circle.y - box.y;
-  const lx = dx * c - dy * s, ly = dx * s + dy * c;
+function contactCircleBox(circle, box, flip) {
+  const [lx, ly] = localPoint(box, circle.x, circle.y);
   const hw = box.w / 2, hh = box.h / 2;
-  const qx = Math.max(-hw, Math.min(hw, lx));
-  const qy = Math.max(-hh, Math.min(hh, ly));
-  const ddx = lx - qx, ddy = ly - qy;
-  const dist2 = ddx * ddx + ddy * ddy;
-  if (dist2 > circle.r * circle.r) return null;
-  let nlx, nly, depth;
-  if (dist2 > 1e-9) {
-    const dist = Math.sqrt(dist2);
-    nlx = ddx / dist; nly = ddy / dist; depth = circle.r - dist;
+  const cx = Math.max(-hw, Math.min(hw, lx)), cy = Math.max(-hh, Math.min(hh, ly));
+  let dx = lx - cx, dy = ly - cy;
+  let dist = Math.hypot(dx, dy);
+  let nx, ny, depth;
+  if (dist > 0) {
+    if (dist >= circle.r) return null;
+    nx = dx / dist; ny = dy / dist; depth = circle.r - dist;
   } else {
-    // Centre inside the box: push out along the shallower axis.
+    // centre inside box: push out along smallest axis
     const px = hw - Math.abs(lx), py = hh - Math.abs(ly);
-    if (px < py) { nlx = lx >= 0 ? 1 : -1; nly = 0; depth = px + circle.r; }
-    else { nlx = 0; nly = ly >= 0 ? 1 : -1; depth = py + circle.r; }
+    if (px < py) { nx = lx >= 0 ? 1 : -1; ny = 0; depth = px + circle.r; }
+    else { nx = 0; ny = ly >= 0 ? 1 : -1; depth = py + circle.r; }
   }
-  // Local normal points from box toward circle; world normal likewise.
-  const wc = Math.cos(box.angle), ws = Math.sin(box.angle);
-  let nx = nlx * wc - nly * ws, ny = nlx * ws + nly * wc;
-  const px = box.x + qx * wc - qy * ws, py = box.y + qx * ws + qy * wc;
-  if (flip) { nx = -nx; ny = -ny; }
-  return { nx, ny, depth, px, py };
+  // normal in world, pointing from box toward circle
+  const wnx = nx * box.cos - ny * box.sin, wny = nx * box.sin + ny * box.cos;
+  const [wpx, wpy] = worldPoint(box, cx, cy);
+  if (flip) return { a: box, b: circle, nx: wnx, ny: wny, depth, px: wpx, py: wpy };
+  return { a: circle, b: box, nx: -wnx, ny: -wny, depth, px: wpx, py: wpy };
 }
 
 function projectBox(b, ax, ay) {
-  const cs = corners(b);
-  let min = Infinity, max = -Infinity;
-  for (const [x, y] of cs) {
-    const d = x * ax + y * ay;
-    if (d < min) min = d;
-    if (d > max) max = d;
-  }
-  return [min, max];
+  let mn = 1e9, mx = -1e9;
+  for (const [x, y] of corners(b)) { const d = x * ax + y * ay; mn = Math.min(mn, d); mx = Math.max(mx, d); }
+  return [mn, mx];
 }
 
-function collideBoxBox(a, b) {
-  const axes = [];
-  for (const body of [a, b]) {
-    const c = Math.cos(body.angle), s = Math.sin(body.angle);
-    axes.push([c, s], [-s, c]);
-  }
-  let best = null;
+function contactBoxBox(a, b) {
+  const axes = [
+    [a.cos, a.sin], [-a.sin, a.cos],
+    [b.cos, b.sin], [-b.sin, b.cos],
+  ];
+  let bestOverlap = 1e9, bestAxis = null;
   for (const [ax, ay] of axes) {
-    const [minA, maxA] = projectBox(a, ax, ay);
-    const [minB, maxB] = projectBox(b, ax, ay);
-    const overlap = Math.min(maxA, maxB) - Math.max(minA, minB);
+    const [a0, a1] = projectBox(a, ax, ay);
+    const [b0, b1] = projectBox(b, ax, ay);
+    const overlap = Math.min(a1, b1) - Math.max(a0, b0);
     if (overlap <= 0) return null;
-    if (!best || overlap < best.depth) best = { nx: ax, ny: ay, depth: overlap };
+    if (overlap < bestOverlap) { bestOverlap = overlap; bestAxis = [ax, ay]; }
   }
-  // Point the normal from a to b.
+  let [nx, ny] = bestAxis;
   const dx = b.x - a.x, dy = b.y - a.y;
-  if (dx * best.nx + dy * best.ny < 0) { best.nx = -best.nx; best.ny = -best.ny; }
-  // Contact point: the average of every corner of either box that lies inside the
-  // other. Averaging (instead of picking one corner) centres the impulse under a
-  // stacked box, so towers rest instead of tipping themselves over.
-  let px = (a.x + b.x) / 2, py = (a.y + b.y) / 2, count = 0, sx = 0, sy = 0;
-  for (const [x, y] of corners(a)) if (pointInBody(b, x, y)) { sx += x; sy += y; count++; }
-  for (const [x, y] of corners(b)) if (pointInBody(a, x, y)) { sx += x; sy += y; count++; }
-  if (count > 0) { px = sx / count; py = sy / count; }
-  best.px = px; best.py = py;
-  return best;
-}
-
-export function collide(a, b) {
-  if (a.shape === 'circle' && b.shape === 'circle') return collideCircleCircle(a, b);
-  if (a.shape === 'circle' && b.shape === 'box') {
-    const hit = collideCircleBox(a, b, false); // normal box->circle, need a->b so flip
-    if (!hit) return null;
-    hit.nx = -hit.nx; hit.ny = -hit.ny;
-    return hit;
-  }
-  if (a.shape === 'box' && b.shape === 'circle') return collideCircleBox(b, a, false);
-  return collideBoxBox(a, b);
-}
-
-function applyImpulse(b, ix, iy, px, py) {
-  if (b.invMass === 0) return;
-  b.vx += ix * b.invMass;
-  b.vy += iy * b.invMass;
-  const rx = px - b.x, ry = py - b.y;
-  b.va += (rx * iy - ry * ix) * b.invI;
-  // Only a real shove wakes a sleeper: the small impulses that cancel gravity
-  // every step must not reset the sleep timer of a resting body.
-  if (b.sleeping && Math.hypot(ix, iy) > 55) wake(b);
-  else if (!b.sleeping && Math.hypot(ix, iy) > 55) b.sleepTimer = 0;
-}
-
-function pointVelocity(b, px, py) {
-  const rx = px - b.x, ry = py - b.y;
-  return [b.vx - b.va * ry, b.vy + b.va * rx];
-}
-
-function resolveContact(a, b, hit, events) {
-  const { nx, ny, depth, px, py } = hit;
-  const invSum = a.invMass + b.invMass;
-  if (invSum === 0) return;
-  // Positional correction (split by inverse mass, slop forgiven).
-  const corr = Math.max(0, depth - PHYSICS.slop) * PHYSICS.correction / invSum;
-  a.x -= nx * corr * a.invMass; a.y -= ny * corr * a.invMass;
-  b.x += nx * corr * b.invMass; b.y += ny * corr * b.invMass;
-
-  const [vax, vay] = pointVelocity(a, px, py);
-  const [vbx, vby] = pointVelocity(b, px, py);
-  const rvx = vbx - vax, rvy = vby - vay;
-  const vn = rvx * nx + rvy * ny;
-  if (vn > 0 && depth < 2) return; // separating already
-  // Restitution slop: slow contacts do not bounce, so resting stacks stay calm.
-  const restitution = vn < -55 ? Math.min(a.restitution, b.restitution) : 0;
-  const rax = px - a.x, ray = py - a.y, rbx = px - b.x, rby = py - b.y;
-  const ran = rax * ny - ray * nx, rbn = rbx * ny - rby * nx;
-  const effMass = invSum + ran * ran * a.invI + rbn * rbn * b.invI;
-  const jn = -(1 + restitution) * vn / Math.max(1e-9, effMass);
-  applyImpulse(a, -jn * nx, -jn * ny, px, py);
-  applyImpulse(b, jn * nx, jn * ny, px, py);
-
-  // Friction along the tangent, clamped by the normal impulse (Coulomb).
-  const [wax, way] = pointVelocity(a, px, py);
-  const [wbx, wby] = pointVelocity(b, px, py);
-  const tx = -ny, ty = nx;
-  const vt = (wbx - wax) * tx + (wby - way) * ty;
-  const rat = rax * ty - ray * tx, rbt = rbx * ty - rby * tx;
-  const effT = invSum + rat * rat * a.invI + rbt * rbt * b.invI;
-  let jt = -vt / Math.max(1e-9, effT);
-  const mu = Math.sqrt(a.friction * b.friction);
-  const maxF = Math.abs(jn) * mu;
-  jt = Math.max(-maxF, Math.min(maxF, jt));
-  applyImpulse(a, -jt * tx, -jt * ty, px, py);
-  applyImpulse(b, jt * tx, jt * ty, px, py);
-
-  const impact = Math.abs(jn);
-  if (impact > 140) {
-    a.hitFlash = Math.min(1, impact / 900);
-    b.hitFlash = Math.min(1, impact / 900);
-    if (events) events.push({ type: 'impact', x: px, y: py, strength: impact, a, b });
-  }
-}
-
-function anchorWorld(b, lx, ly) {
-  const c = Math.cos(b.angle), s = Math.sin(b.angle);
-  return [b.x + lx * c - ly * s, b.y + lx * s + ly * c];
-}
-
-function solveJoint(joint) {
-  const { a, b } = joint;
-  if (a.invMass === 0 && b.invMass === 0) return;
-  const [ax, ay] = anchorWorld(a, joint.ax, joint.ay);
-  const [bx, by] = anchorWorld(b, joint.bx, joint.by);
-  const dx = bx - ax, dy = by - ay;
-  const dist = Math.hypot(dx, dy) || 1e-6;
-  if (joint.type === 'rope' && dist <= joint.rest) return;
-  const nx = dx / dist, ny = dy / dist;
-  const err = dist - joint.rest;
-  const invSum = a.invMass + b.invMass;
-  if (invSum === 0) return;
-  const corr = err * 0.8 / invSum;
-  a.x += nx * corr * a.invMass; a.y += ny * corr * a.invMass;
-  b.x -= nx * corr * b.invMass; b.y -= ny * corr * b.invMass;
-  // Kill relative velocity along the joint axis (keeps rods from stretching under load).
-  const [vax, vay] = pointVelocity(a, ax, ay);
-  const [vbx, vby] = pointVelocity(b, bx, by);
-  const vn = (vbx - vax) * nx + (vby - vay) * ny;
-  const j = -vn / invSum * 0.6;
-  applyImpulse(a, -j * nx, -j * ny, ax, ay);
-  applyImpulse(b, j * nx, j * ny, bx, by);
-  if (joint.type === 'weld') {
-    // Hold the welded angle difference with a soft angular spring.
-    let diff = (b.angle - a.angle) - joint.angleDiff;
-    while (diff > Math.PI) diff -= Math.PI * 2;
-    while (diff < -Math.PI) diff += Math.PI * 2;
-    const spin = diff * 0.18 + (b.va - a.va) * 0.08;
-    if (a.invI) a.va += spin * 0.5;
-    if (b.invI) b.va -= spin * 0.5;
-    if (Math.abs(diff) > 0.05) { wake(a); wake(b); }
-  }
-}
-
-export function makeJoint(type, a, b, ax, ay, bx, by) {
-  const [wax, way] = anchorWorld(a, ax, ay);
-  const [wbx, wby] = anchorWorld(b, bx, by);
-  return {
-    type, a, b, ax, ay, bx, by,
-    rest: Math.hypot(wbx - wax, wby - way),
-    angleDiff: b.angle - a.angle,
+  if (dx * nx + dy * ny < 0) { nx = -nx; ny = -ny; }
+  // one contact per corner of either box that lies inside the other:
+  // two points for a flat stack, which is what keeps towers stable
+  const pts = [];
+  const inside = (box, other) => {
+    for (const [x, y] of corners(box)) {
+      const [lx, ly] = localPoint(other, x, y);
+      if (Math.abs(lx) <= other.w / 2 + 0.5 && Math.abs(ly) <= other.h / 2 + 0.5) pts.push([x, y]);
+    }
   };
+  inside(a, b); inside(b, a);
+  if (!pts.length) pts.push([(a.x + b.x) / 2, (a.y + b.y) / 2]);
+  return pts.map(([px, py]) => ({ a, b, nx, ny, depth: bestOverlap, px, py }));
 }
 
-/** Radial blast: wakes everything nearby and throws it outward, spinning as it goes. */
-export function applyExplosion(bodies, x, y, radius, power) {
+export function findContact(a, b) {
+  const cs = findContacts(a, b);
+  return cs.length ? cs[0] : null;
+}
+
+export function findContacts(a, b) {
+  if (a.shape === 'circle' && b.shape === 'circle') { const c = contactCircleCircle(a, b); return c ? [c] : []; }
+  if (a.shape === 'circle' && b.shape === 'box') { const c = contactCircleBox(a, b, false); return c ? [c] : []; }
+  if (a.shape === 'box' && b.shape === 'circle') { const c = contactCircleBox(b, a, true); return c ? [c] : []; }
+  return contactBoxBox(a, b) || [];
+}
+
+function applyImpulse(b, jx, jy, rx, ry) {
+  b.vx += jx * b.invMass; b.vy += jy * b.invMass;
+  b.av += (rx * jy - ry * jx) * b.invI;
+}
+
+function pointVel(b, rx, ry) {
+  return [b.vx - b.av * ry, b.vy + b.av * rx];
+}
+
+function solveContact(c) {
+  const { a, b } = c;
+  const invSum = a.invMass + b.invMass;
+  if (invSum === 0) return;
+  const rax = c.px - a.x, ray = c.py - a.y;
+  const rbx = c.px - b.x, rby = c.py - b.y;
+  const [vax, vay] = pointVel(a, rax, ray);
+  const [vbx, vby] = pointVel(b, rbx, rby);
+  const rvx = vbx - vax, rvy = vby - vay;
+  const vn = rvx * c.nx + rvy * c.ny;
+  const rest = Math.max(a.rest, b.rest);
+  const restitution = vn < -40 ? -rest * vn : 0;
+  const raCn = rax * c.ny - ray * c.nx, rbCn = rbx * c.ny - rby * c.nx;
+  const effMass = 1 / (invSum + raCn * raCn * a.invI + rbCn * rbCn * b.invI);
+  let jn = effMass * (-vn + restitution);
+  if (jn < 0) jn = 0;
+  applyImpulse(a, -jn * c.nx, -jn * c.ny, rax, ray);
+  applyImpulse(b, jn * c.nx, jn * c.ny, rbx, rby);
+  // friction
+  const [vax2, vay2] = pointVel(a, rax, ray);
+  const [vbx2, vby2] = pointVel(b, rbx, rby);
+  const rvx2 = vbx2 - vax2, rvy2 = vby2 - vay2;
+  const tx = -c.ny, ty = c.nx;
+  const vt = rvx2 * tx + rvy2 * ty;
+  const raCt = rax * ty - ray * tx, rbCt = rbx * ty - rby * tx;
+  const effMassT = 1 / (invSum + raCt * raCt * a.invI + rbCt * rbCt * b.invI);
+  let jt = effMassT * (-vt);
+  const mu = Math.sqrt(a.friction * b.friction);
+  const maxF = mu * jn;
+  jt = Math.max(-maxF, Math.min(maxF, jt));
+  applyImpulse(a, -jt * tx, -jt * ty, rax, ray);
+  applyImpulse(b, jt * tx, jt * ty, rbx, rby);
+  c.impulse = jn;
+}
+
+function correctPosition(c) {
+  const invSum = c.a.invMass + c.b.invMass;
+  if (invSum === 0) return;
+  const corr = Math.max(c.depth - SLOP, 0) * POS_CORRECT / invSum;
+  c.a.x -= c.nx * corr * c.a.invMass; c.a.y -= c.ny * corr * c.a.invMass;
+  c.b.x += c.nx * corr * c.b.invMass; c.b.y += c.ny * corr * c.b.invMass;
+}
+
+// Joints: {type:'weld'|'rope'|'pin', a, b|null, ax,ay (local anchor on a), bx,by (local on b) or wx,wy world point, rest (rope length), relAngle (weld)}
+export function makeWeld(a, b) {
+  // a weld to a motor wheel is an axle: anchored at the wheel's centre so
+  // the anchor does not orbit as the wheel spins; angle stays free
+  const axle = a.motor || b.motor;
+  let anchor;
+  if (a.motor) anchor = [a.x, a.y];
+  else if (b.motor) anchor = [b.x, b.y];
+  else anchor = [(a.x + b.x) / 2, (a.y + b.y) / 2];
+  const [ax, ay] = localPoint(a, anchor[0], anchor[1]);
+  const [bx, by] = localPoint(b, anchor[0], anchor[1]);
+  return { type: 'weld', a, b, ax, ay, bx, by, relAngle: axle ? null : b.angle - a.angle };
+}
+export function makeRope(a, b) {
+  const [ax, ay] = localPoint(a, b.x, b.y);
+  const [bx, by] = localPoint(b, a.x, a.y);
+  return { type: 'rope', a, b, ax, ay, bx, by, rest: Math.hypot(b.x - a.x, b.y - a.y) };
+}
+export function makePin(a, wx, wy) {
+  const [ax, ay] = localPoint(a, wx, wy);
+  return { type: 'pin', a, b: null, ax, ay, wx, wy };
+}
+
+function solveJoint(j, dt) {
+  const a = j.a;
+  const [pax, pay] = worldPoint(a, j.ax, j.ay);
+  if (j.type === 'pin') {
+    if (a.invMass === 0) return;
+    const dx = j.wx - pax, dy = j.wy - pay;
+    const k = 0.25;
+    const rx = pax - a.x, ry = pay - a.y;
+    const [vx, vy] = pointVel(a, rx, ry);
+    const jx = (dx * k / dt - vx) / a.invMass, jy = (dy * k / dt - vy) / a.invMass;
+    applyImpulse(a, jx, jy, rx, ry);
+    return;
+  }
+  const b = j.b;
+  const [pbx, pby] = worldPoint(b, j.bx, j.by);
+  const dx = pbx - pax, dy = pby - pay;
+  const dist = Math.hypot(dx, dy);
+  if (j.type === 'rope') {
+    if (dist <= j.rest || dist === 0) return;
+    const nx = dx / dist, ny = dy / dist;
+    const stretch = dist - j.rest;
+    const rax = pax - a.x, ray = pay - a.y, rbx = pbx - b.x, rby = pby - b.y;
+    const [vax, vay] = pointVel(a, rax, ray);
+    const [vbx, vby] = pointVel(b, rbx, rby);
+    const vn = (vbx - vax) * nx + (vby - vay) * ny;
+    const invSum = a.invMass + b.invMass;
+    if (invSum === 0) return;
+    const lam = (stretch * 0.3 / dt - vn) / invSum;
+    applyImpulse(a, lam * nx, lam * ny, rax, ray);
+    applyImpulse(b, -lam * nx, -lam * ny, rbx, rby);
+    return;
+  }
+  // weld: anchor points together + relative angle locked
+  const rax = pax - a.x, ray = pay - a.y, rbx = pbx - b.x, rby = pby - b.y;
+  const [vax, vay] = pointVel(a, rax, ray);
+  const [vbx, vby] = pointVel(b, rbx, rby);
+  const invSum = a.invMass + b.invMass;
+  if (invSum > 0) {
+    const k = 0.35;
+    let jx = ((dx * k / dt) - (vbx - vax)) / invSum;
+    let jy = ((dy * k / dt) - (vby - vay)) / invSum;
+    jx = Math.max(-3000, Math.min(3000, jx));
+    jy = Math.max(-3000, Math.min(3000, jy));
+    applyImpulse(a, jx, jy, rax, ray);
+    applyImpulse(b, -jx, -jy, rbx, rby);
+  }
+  const invISum = a.invI + b.invI;
+  if (invISum > 0 && j.relAngle !== null && j.relAngle !== undefined) {
+    let dAng = (b.angle - a.angle) - j.relAngle;
+    dAng = Math.atan2(Math.sin(dAng), Math.cos(dAng));
+    const relAv = b.av - a.av;
+    let lam = (dAng * 0.35 / dt - relAv) / invISum;
+    lam = Math.max(-4000, Math.min(4000, lam));
+    a.av += lam * a.invI; b.av -= lam * b.invI;
+  }
+}
+
+export function wake(b) { b.asleep = false; b.sleepTimer = 0; }
+
+export function explode(bodies, x, y, radius, power) {
+  const hit = [];
   for (const b of bodies) {
     if (b.invMass === 0) continue;
     const dx = b.x - x, dy = b.y - y;
-    const dist = Math.max(18, Math.hypot(dx, dy));
-    if (dist > radius) continue;
-    const fall = 1 - dist / radius;
-    const force = power * fall * fall;
-    b.vx += (dx / dist) * force * b.invMass * 60;
-    // Blasts loft as well as shove: a strong upward bias reads true on screen.
-    b.vy += (dy / dist) * force * b.invMass * 60 - force * b.invMass * 52;
-    b.va += ((dx * 0.02) - (dy * 0.013)) * fall * (b.id % 2 ? 1 : -1) * 6;
+    const dist = Math.hypot(dx, dy);
+    if (dist > radius + Math.max(b.w, b.h, b.r * 2)) continue;
+    const fall = Math.max(0, 1 - dist / radius);
+    const nx = dist > 0.001 ? dx / dist : 0, ny = dist > 0.001 ? dy / dist : -1;
+    const mass = 1 / b.invMass;
+    const dv = power * fall * 0.55 / (1 + mass * 0.08);
+    b.vx += nx * dv; b.vy += (ny - 0.35) * dv;
+    b.av += (Math.random() - 0.5) * 6 * fall;
     wake(b);
+    hit.push(b);
   }
+  return hit;
 }
 
-/**
- * Advance every body one fixed step. `drag` is {body, x, y} while the player hauls a
- * part around (a stiff spring, so throws keep their velocity). `drive` is -1/0/1 for
- * motor wheels. Returns impact events for sound and particles.
- */
-export function stepPhysics(bodies, joints, dt, gravity, drag, drive) {
-  const events = [];
-  for (const b of bodies) {
-    if (b.invMass === 0 || b.pinned) continue;
-    if (b.motor && drive !== 0) wake(b); // pressing drive wakes a sleeping cart
-    if (b.sleeping) continue;
-    b.vy += gravity * b.buoyancy * dt;
-    if (b.buoyancy < 0) b.vy = Math.max(b.vy, -260); // balloons rise gently, not rockets
-    b.vx *= 0.999;
-    b.va *= 0.995;
-    if (b.motor && drive !== 0) {
-      const target = drive * 9;
-      b.va += (target - b.va) * Math.min(1, dt * 7);
+export function stepWorld(world, dt) {
+  if (world.drive) for (const b of world.bodies) if (b.motor) wake(b);
+  const sub = dt / SUBSTEPS;
+  for (let s = 0; s < SUBSTEPS; s++) {
+    for (const b of world.bodies) {
+      if (b.invMass === 0) continue;
+      if (b.asleep) continue;
+      let gy = world.gravity;
+      if (b.balloon) gy = -world.gravity * 0.55; // balloons float up
+      b.vy += gy * sub;
+      if (b.motor && world.drive !== 0) {
+        // velocity servo: spin toward the target rate; ground friction
+        // converts the spin into travel (av = vx/r rolls toward +x)
+        const target = world.drive * 11;
+        b.av += (target - b.av) * Math.min(1, 10 * sub);
+      }
+      b.vx *= 0.999; b.vy *= 0.999; b.av *= 0.998;
+      b.vx = Math.max(-4000, Math.min(4000, b.vx));
+      b.vy = Math.max(-4000, Math.min(4000, b.vy));
+      b.av = Math.max(-30, Math.min(30, b.av));
+      if (!Number.isFinite(b.x) || !Number.isFinite(b.y)) { b.x = 640; b.y = 200; b.vx = 0; b.vy = 0; b.av = 0; }
+      b.x += b.vx * sub; b.y += b.vy * sub; b.angle += b.av * sub;
+      syncTrig(b);
     }
-  }
-
-  if (drag && drag.body && drag.body.invMass > 0 && !drag.body.pinned) {
-    const b = drag.body;
-    wake(b);
-    const k = 260 * b.mass;
-    const fx = (drag.x - b.x) * k - b.vx * b.mass * 9;
-    const fy = (drag.y - b.y) * k - b.vy * b.mass * 9;
-    b.vx += (fx / b.mass) * dt;
-    b.vy += (fy / b.mass) * dt;
-    b.va *= 0.92;
-  }
-
-  for (const b of bodies) {
-    if (b.invMass === 0 || b.pinned || b.sleeping) continue;
-    b.x += b.vx * dt;
-    b.y += b.vy * dt;
-    b.angle += b.va * dt;
-    if (b.hitFlash > 0) b.hitFlash = Math.max(0, b.hitFlash - dt * 3);
-  }
-
-  for (let iter = 0; iter < PHYSICS.iterations; iter++) {
+    // contacts
+    const contacts = [];
+    const bodies = world.bodies;
     for (let i = 0; i < bodies.length; i++) {
-      for (let j = i + 1; j < bodies.length; j++) {
-        const a = bodies[i], b = bodies[j];
+      for (let k = i + 1; k < bodies.length; k++) {
+        const a = bodies[i], b = bodies[k];
         if (a.invMass === 0 && b.invMass === 0) continue;
-        if (a.sleeping && b.sleeping) continue;
-        // Broad phase: bounding circles.
-        const ra = a.shape === 'circle' ? a.r : Math.hypot(a.w, a.h) / 2;
-        const rb = b.shape === 'circle' ? b.r : Math.hypot(b.w, b.h) / 2;
-        const dx = b.x - a.x, dy = b.y - a.y;
-        if (dx * dx + dy * dy > (ra + rb) * (ra + rb)) continue;
-        const hit = collide(a, b);
-        if (hit) {
-          if (a.sleeping && (Math.abs(b.vx) + Math.abs(b.vy) > 30)) wake(a);
-          if (b.sleeping && (Math.abs(a.vx) + Math.abs(a.vy) > 30)) wake(b);
-          resolveContact(a, b, hit, iter === 0 ? events : null);
-        }
+        const aa = aabb(a), bb = aabb(b);
+        if (aa[2] < bb[0] || bb[2] < aa[0] || aa[3] < bb[1] || bb[3] < aa[1]) continue;
+        for (const c of findContacts(a, b)) contacts.push(c);
       }
     }
-    for (const joint of joints) solveJoint(joint);
+    // wake sleeping bodies hit hard
+    for (const c of contacts) {
+      const speed = Math.hypot(c.a.vx - c.b.vx, c.a.vy - c.b.vy);
+      if (speed > WAKE_SPEED) { wake(c.a); wake(c.b); }
+    }
+    for (let it = 0; it < ITERATIONS; it++) {
+      for (const c of contacts) solveContact(c);
+    }
+    // joints once per substep: their positional term would overshoot if
+    // re-applied every contact iteration
+    for (const j of world.joints) solveJoint(j, sub);
+    for (const c of contacts) correctPosition(c);
+    for (const b of world.bodies) {
+      b.av = Math.max(-30, Math.min(30, b.av));
+      syncTrig(b);
+    }
   }
-
-  // Sleep: still bodies stop costing solver time and stacks stop jittering.
-  for (const b of bodies) {
-    if (b.invMass === 0 || b.pinned || b.sleeping) continue;
-    if (Math.hypot(b.vx, b.vy) < PHYSICS.sleepSpeed && Math.abs(b.va) < PHYSICS.sleepSpin) {
+  // sleeping update
+  for (const b of world.bodies) {
+    if (b.invMass === 0 || b.asleep) continue;
+    const sp = Math.hypot(b.vx, b.vy);
+    if (sp < SLEEP_SPEED * 2.5 && Math.abs(b.av) < SLEEP_ANG * 2) { b.vx *= 0.7; b.vy *= 0.7; b.av *= 0.7; }
+    if (sp < SLEEP_SPEED && Math.abs(b.av) < SLEEP_ANG) {
       b.sleepTimer += dt;
-      if (b.sleepTimer > PHYSICS.sleepDelay) {
-        b.sleeping = true;
-        b.vx = 0; b.vy = 0; b.va = 0;
-      }
-    } else {
-      b.sleepTimer = 0;
-    }
+      if (b.sleepTimer > SLEEP_TIME) { b.asleep = true; b.vx = 0; b.vy = 0; b.av = 0; }
+    } else b.sleepTimer = 0;
   }
-  return events;
+  world.contacts = world.contacts || [];
 }
 
-/** Highest point (smallest y) of any dynamic body — for the tower challenge. */
-export function topmostY(bodies) {
-  let top = Infinity;
-  for (const b of bodies) {
-    if (b.invMass === 0) continue;
-    if (b.shape === 'circle') top = Math.min(top, b.y - b.r);
-    else for (const [, y] of corners(b)) top = Math.min(top, y);
-  }
-  return top;
-}
-
-export function bodyTopY(b) {
-  if (b.shape === 'circle') return b.y - b.r;
-  let top = Infinity;
-  for (const [, y] of corners(b)) top = Math.min(top, y);
-  return top;
-}
+export function step(world) { stepWorld(world, STEP); }

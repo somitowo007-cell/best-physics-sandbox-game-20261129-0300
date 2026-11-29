@@ -1,344 +1,252 @@
-// Boot and the one loop: input is read every frame, the world advances in fixed
-// 1/60 s steps, and the renderer paints what is there. This file also wires the
-// DOM toolbar (tools, presets, challenges, gravity) to the world — the canvas
-// stays a pure view of the simulation.
-//
-// ?shot=build|motion|collapse|result stages that scene instead of running the
-// loop, paints it twice and sets window.__shotReady for a screenshot.
-
-import { CHALLENGES, GRAVITIES, PARTS, SAVE_KEY, STEP, TOOLS } from './config.js';
-import { createWorld } from './world.js';
-import { createRenderer } from './render.js';
-import { createInput } from './input.js';
-import { createAudio } from './audio.js';
-import { overlapsAny, pickBody, wake } from './physics.js';
+// Tinkerfall Yard — boot, fixed-step loop, DOM toolbar wiring (v2).
+import { W, H, STEP, GRID, PARTS, TOOLS, PRESETS, CHALLENGES, GRAVITIES } from './config.js';
+import { stepWorld, containsPoint, makeWeld, makeRope, makePin, wake, aabb, syncTrig } from './physics.js';
+import {
+  makeWorld, spawnPart, clearDynamic, setGravity, buildPreset, launchCatapult,
+  setupChallenge, checkChallenge, blast, lightTNT, updateFuses, updateParticles, snapshot, restore,
+} from './world.js';
+import { drawWorld } from './render.js';
+import { makeInput, takeActions } from './input.js';
+import * as sfx from './audio.js';
 import { stageShot } from './shots.js';
 
-const MAX_FRAME = 0.25;
-const params = new URLSearchParams(window.location.search);
-const shot = params.get('shot');
-
 const canvas = document.getElementById('game');
-const status = document.getElementById('status');
-const world = createWorld();
-const renderer = createRenderer(canvas);
-const audio = createAudio();
+const ctx = canvas.getContext('2d');
+const world = makeWorld();
+const input = makeInput(canvas);
 
-function announce(message) {
-  if (status) status.textContent = message;
+const ui = {
+  mode: 'part', partId: 'crate', toolId: 'move',
+  angle: 0, snap: false, paused: false, slowmo: false,
+  drag: null, linkFrom: null, selected: null, ghost: null,
+};
+const undoStack = [], redoStack = [];
+const MAX_HISTORY = 40;
+
+function pushHistory() {
+  undoStack.push(snapshot(world));
+  if (undoStack.length > MAX_HISTORY) undoStack.shift();
+  redoStack.length = 0;
 }
 
-function runShot(name) {
-  const scene = stageShot(name, world);
-  let painted = 0;
-  function paint() {
-    renderer.draw(world.state, { ghost: scene.ghost || null, ghostOk: scene.ghostOk !== false, mouse: { x: 0, y: 0 } });
-    painted += 1;
-    if (painted < 2) requestAnimationFrame(paint);
-    else window.__shotReady = true;
-  }
-  requestAnimationFrame(paint);
+function setStatus(msg) {
+  const el = document.getElementById('status');
+  if (el) el.textContent = msg;
+  const hint = document.getElementById('hint');
+  if (hint) hint.textContent = msg;
 }
 
-function runGame() {
-  const input = createInput(canvas, renderer.toWorld);
-  const state = world.state;
+function setGoalText() {
+  const c = CHALLENGES.find((v) => v.id === world.challenge);
+  document.getElementById('goal-text').textContent = c ? c.goal : '';
+}
 
-  let tool = 'hand';
-  let ghostAngle = 0;
-  let snap = false;
-  let drag = null;          // {body, dx, dy} while hauling a part
-  let linkFrom = null;      // first body picked by weld/rope tools
-  let lastPaintAt = null;   // last spawn position while drag-painting parts
-  let wasWon = false;
-
-  const undoStack = [];
-  const redoStack = [];
-  function remember() {
-    undoStack.push(world.snapshot());
-    if (undoStack.length > 60) undoStack.shift();
-    redoStack.length = 0;
+// ---- toolbar DOM ----
+function buildToolbar() {
+  const bar = document.getElementById('toolbar');
+  bar.innerHTML = '';
+  for (const p of PARTS) {
+    const btn = document.createElement('button');
+    btn.type = 'button'; btn.className = 'tool'; btn.dataset.part = p.id;
+    btn.innerHTML = `<span class="swatch ${p.sw}"></span>${p.label}`;
+    btn.addEventListener('click', () => selectPart(p.id));
+    bar.appendChild(btn);
   }
-  function undo() {
-    if (!undoStack.length) { world.say('Nothing to undo.'); return; }
-    redoStack.push(world.snapshot());
-    world.restore(undoStack.pop());
-    drag = null; linkFrom = null;
-  }
-  function redo() {
-    if (!redoStack.length) { world.say('Nothing to redo.'); return; }
-    undoStack.push(world.snapshot());
-    world.restore(redoStack.pop());
-    drag = null; linkFrom = null;
-  }
-
-  // ---- Toolbar (built from config so the page and the game can never disagree) ----
-  const toolbar = document.getElementById('toolbar');
-  const toolButtons = new Map();
   for (const t of TOOLS) {
     const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.className = 'tool';
-    btn.dataset.tool = t.id;
-    btn.title = t.hint;
-    btn.innerHTML = `<span class="swatch sw-${t.part ? PARTS[t.part].material : 'tool'}"></span>${t.label}`;
-    btn.addEventListener('click', () => setTool(t.id));
-    toolbar.appendChild(btn);
-    toolButtons.set(t.id, btn);
+    btn.type = 'button'; btn.className = 'tool'; btn.dataset.tool = t.id;
+    btn.innerHTML = `<span class="swatch sw-tool"></span>${t.label}`;
+    btn.addEventListener('click', () => selectTool(t.id));
+    bar.appendChild(btn);
   }
-  const hint = document.getElementById('hint');
-  function setTool(id) {
-    tool = id;
-    linkFrom = null;
-    ghostAngle = 0;
-    for (const [key, btn] of toolButtons) btn.classList.toggle('active', key === id);
-    const spec = TOOLS.find((t) => t.id === id);
-    if (hint && spec) hint.textContent = spec.hint;
-    audio.click();
-  }
-  setTool('hand');
-
   const presets = document.getElementById('presets');
-  for (const [id, label] of [['tower', 'Tower'], ['bridge', 'Bridge'], ['cart', 'Cart'], ['catapult', 'Catapult'], ['castle', 'Castle']]) {
+  presets.innerHTML = '';
+  for (const p of PRESETS) {
     const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.className = 'preset';
-    btn.textContent = label;
-    btn.addEventListener('click', () => { remember(); world.presets[id](); audio.pop(); });
+    btn.type = 'button'; btn.className = 'preset'; btn.dataset.preset = p.id;
+    btn.textContent = p.label;
+    btn.addEventListener('click', () => { pushHistory(); buildPreset(world, p.id); sfx.pop(); setStatus(`${p.label} built.`); });
     presets.appendChild(btn);
   }
-
-  const challengeSelect = document.getElementById('challenge');
-  for (const c of CHALLENGES) {
-    const opt = document.createElement('option');
-    opt.value = c.id;
-    opt.textContent = c.label;
-    challengeSelect.appendChild(opt);
-  }
-  const goalText = document.getElementById('goal-text');
-  challengeSelect.addEventListener('change', () => {
-    remember();
-    world.setupChallenge(challengeSelect.value);
-    wasWon = false;
-    const c = CHALLENGES.find((x) => x.id === challengeSelect.value);
-    if (goalText && c) goalText.textContent = c.goal;
-    announce(`Challenge: ${c ? c.label : ''}. ${c ? c.goal : ''}`);
-  });
-
-  const gravitySelect = document.getElementById('gravity');
-  for (const g of GRAVITIES) {
-    const opt = document.createElement('option');
-    opt.value = String(g.g);
-    opt.textContent = g.label;
-    if (g.id === 'earth') opt.selected = true;
-    gravitySelect.appendChild(opt);
-  }
-  gravitySelect.addEventListener('change', () => {
-    state.gravity = Number(gravitySelect.value);
-    for (const b of state.bodies) wake(b);
-    world.say(`Gravity: ${gravitySelect.options[gravitySelect.selectedIndex].text}`);
-  });
-
-  const pauseBtn = document.getElementById('btn-pause');
-  function togglePause() {
-    state.paused = !state.paused;
-    pauseBtn.textContent = state.paused ? 'Play' : 'Pause';
-    announce(state.paused ? 'Paused.' : 'Playing.');
-  }
-  pauseBtn.addEventListener('click', togglePause);
-  document.getElementById('btn-reset').addEventListener('click', () => {
-    remember();
-    world.setupChallenge(challengeSelect.value);
-    wasWon = false;
-  });
-  document.getElementById('btn-clear').addEventListener('click', () => {
-    remember();
-    state.bodies = state.bodies.filter((b) => b.kind === 'ground');
-    state.joints = [];
-    world.say('Yard cleared. The ground stays; your dignity is optional.');
-  });
-  document.getElementById('btn-undo').addEventListener('click', undo);
-  document.getElementById('btn-redo').addEventListener('click', redo);
-  document.getElementById('btn-launch').addEventListener('click', () => {
-    if (world.launchCatapult()) audio.launch();
-  });
-  document.getElementById('btn-save').addEventListener('click', () => {
-    try {
-      window.localStorage.setItem(SAVE_KEY, world.snapshot());
-      world.say('Build saved in this browser.');
-    } catch { world.say('Saving is unavailable in this browser.'); }
-  });
-  document.getElementById('btn-load').addEventListener('click', () => {
-    try {
-      const saved = window.localStorage.getItem(SAVE_KEY);
-      if (saved) { remember(); world.restore(saved); }
-      else world.say('No saved build yet — press Save first.');
-    } catch { world.say('Loading is unavailable in this browser.'); }
-  });
-  const soundBtn = document.getElementById('btn-sound');
-  soundBtn.addEventListener('click', () => {
-    audio.setMuted(!audio.isMuted());
-    soundBtn.textContent = audio.isMuted() ? 'Sound: off' : 'Sound: on';
-  });
-  document.getElementById('slowmo').addEventListener('change', (event) => {
-    state.timeScale = event.target.checked ? 0.35 : 1;
-  });
-
-  // ---- Pointer tools ----
-  function snapped(x, y) {
-    if (!snap) return { x, y };
-    return { x: Math.round(x / 26) * 26, y: Math.round(y / 26) * 26 };
-  }
-
-  function ghostFor(x, y) {
-    const spec = TOOLS.find((t) => t.id === tool);
-    if (!spec || !spec.part) return null;
-    const part = PARTS[spec.part];
-    const pos = snapped(x, y);
-    return {
-      kind: spec.part, material: part.material, shape: part.shape,
-      w: part.w || 0, h: part.h || 0, r: part.r || 0,
-      x: pos.x, y: pos.y,
-      angle: part.angle !== undefined && ghostAngle === 0 ? part.angle : ghostAngle,
-      hitFlash: 0, fuse: -1, pinned: !!part.fixed,
-    };
-  }
-
-  function placeAt(x, y) {
-    const ghost = ghostFor(x, y);
-    if (!ghost) return;
-    if (overlapsAny(state.bodies, ghost)) { world.say('No room there — that spot overlaps something solid.'); return; }
-    const body = world.spawnPart(ghost.kind, ghost.x, ghost.y, ghost.angle);
-    if (body) audio.pop();
-  }
-
-  function handlePointer() {
-    const p = input.pointer;
-    if (p.justRight) {
-      const body = pickBody(state.bodies, p.x, p.y);
-      if (body) { remember(); world.removeBody(body); audio.click(); }
-      return;
-    }
-    if (!p.justDown && !(p.down && lastPaintAt)) {
-      if (!p.down) { drag = null; lastPaintAt = null; }
-      return;
-    }
-    const spec = TOOLS.find((t) => t.id === tool);
-    if (spec && spec.part) {
-      if (p.justDown) remember();
-      // Drag-paint: keep placing while the button is held and the mouse moved on.
-      if (p.justDown || (lastPaintAt && Math.hypot(p.x - lastPaintAt.x, p.y - lastPaintAt.y) > 56)) {
-        placeAt(p.x, p.y);
-        lastPaintAt = { x: p.x, y: p.y };
-      }
-      return;
-    }
-    if (!p.justDown) return;
-    const body = pickBody(state.bodies, p.x, p.y);
-    if (tool === 'hand') {
-      if (body && body.explosive && world.lightFuse(body)) { audio.fuse(); return; }
-      if (body && !body.pinned) {
-        drag = { body, dx: body.x - p.x, dy: body.y - p.y };
-        wake(body);
-      }
-    } else if (tool === 'weld' || tool === 'rope') {
-      if (!body) return;
-      if (!linkFrom) { linkFrom = body; world.say(tool === 'weld' ? 'Now click the part to weld it to.' : 'Now click the other end of the rope.'); }
-      else if (linkFrom !== body) {
-        remember();
-        if (tool === 'weld') world.weld(linkFrom, body);
-        else world.rope(linkFrom, body);
-        linkFrom = null;
-        audio.click();
-      }
-    } else if (tool === 'pin') {
-      if (body) {
-        remember();
-        body.pinned = !body.pinned;
-        body.vx = 0; body.vy = 0; body.va = 0;
-        wake(body);
-        world.say(body.pinned ? 'Pinned in place.' : 'Unpinned — gravity resumes.');
-        audio.click();
-      }
-    } else if (tool === 'blast') {
-      world.explode(p.x, p.y, 210, 26);
-      audio.boom();
-    } else if (tool === 'erase') {
-      if (body) { remember(); world.removeBody(body); audio.click(); }
-    }
-  }
-
-  function handleActions() {
-    for (const action of input.takeActions()) {
-      if (action === 'pause') togglePause();
-      else if (action === 'rotate') ghostAngle += Math.PI / 12;
-      else if (action === 'rotate-left') ghostAngle -= Math.PI / 12;
-      else if (action === 'rotate-right') ghostAngle += Math.PI / 12;
-      else if (action === 'snap') { snap = !snap; world.say(snap ? 'Grid snap on (G).' : 'Grid snap off.'); }
-      else if (action === 'launch') { if (world.launchCatapult()) audio.launch(); }
-      else if (action === 'undo') undo();
-      else if (action === 'redo') redo();
-      else if (action === 'save') document.getElementById('btn-save').click();
-      else if (action === 'mute') soundBtn.click();
-      else if (action === 'cancel') { linkFrom = null; drag = null; }
-      else if (action === 'blast-here') { world.explode(input.pointer.x, input.pointer.y, 210, 26); audio.boom(); }
-      else if (action === 'pin-here') {
-        const body = pickBody(state.bodies, input.pointer.x, input.pointer.y);
-        if (body) { remember(); body.pinned = !body.pinned; wake(body); }
-      } else if (action === 'erase-here') {
-        const body = pickBody(state.bodies, input.pointer.x, input.pointer.y);
-        if (body) { remember(); world.removeBody(body); }
-      } else if (action.startsWith('tool-')) {
-        const index = Number(action.slice(5));
-        if (index >= 1 && index <= 9 && TOOLS[index - 1]) setTool(TOOLS[index - 1].id);
-        else if (index === 0 && TOOLS[9]) setTool(TOOLS[9].id);
-      }
-    }
-  }
-
-  let accumulator = 0;
-  let last = performance.now();
-  function frame(now) {
-    requestAnimationFrame(frame);
-    accumulator += Math.min((now - last) / 1000, MAX_FRAME);
-    last = now;
-    handleActions();
-    handlePointer();
-
-    const dragTarget = drag ? { body: drag.body, x: input.pointer.x + drag.dx, y: input.pointer.y + drag.dy } : null;
-    if (!input.pointer.down) drag = null;
-
-    while (accumulator >= STEP) {
-      const events = world.step(STEP, dragTarget, input.drive());
-      for (const ev of events) {
-        if (ev.type === 'impact') audio.thud(ev.strength);
-        else if (ev.type === 'explosion') audio.boom();
-      }
-      accumulator -= STEP;
-    }
-    if (state.won && !wasWon) { wasWon = true; audio.win(); announce('Challenge complete!'); }
-
-    const ghost = ghostFor(input.pointer.x, input.pointer.y);
-    renderer.draw(state, {
-      ghost,
-      ghostOk: ghost ? !overlapsAny(state.bodies, ghost) : true,
-      snap,
-      mouse: input.pointer,
-      linkFrom,
-      hoverBody: tool === 'hand' || tool === 'erase' || tool === 'pin' ? pickBody(state.bodies, input.pointer.x, input.pointer.y) : null,
-    });
-    input.endFrame();
-  }
-
-  document.addEventListener('visibilitychange', () => {
-    if (document.hidden && !state.paused) togglePause();
-  });
-  canvas.addEventListener('pointerdown', () => audio.unlock(), { once: true });
-
-  if (goalText) goalText.textContent = CHALLENGES[0].goal;
-  announce('Tinkerfall Yard. Pick a part from the toolbar and click the yard to place it.');
-  requestAnimationFrame(frame);
+  const chal = document.getElementById('challenge');
+  chal.innerHTML = CHALLENGES.map((c) => `<option value="${c.id}">${c.label}</option>`).join('');
+  chal.addEventListener('change', () => { pushHistory(); setupChallenge(world, chal.value); setGoalText(); });
+  const grav = document.getElementById('gravity');
+  grav.innerHTML = GRAVITIES.map((g) => `<option value="${g.id}"${g.id === 'earth' ? ' selected' : ''}>${g.label}</option>`).join('');
+  grav.addEventListener('change', () => setGravity(world, grav.value));
+  markActive();
 }
 
-if (shot) runShot(shot);
-else runGame();
+function markActive() {
+  document.querySelectorAll('#toolbar .tool').forEach((el) => {
+    const active = (ui.mode === 'part' && el.dataset.part === ui.partId) || (ui.mode === 'tool' && el.dataset.tool === ui.toolId);
+    el.classList.toggle('active', !!active);
+  });
+}
+function selectPart(id) { ui.mode = 'part'; ui.partId = id; const p = PARTS.find((v) => v.id === id); ui.angle = p && p.angle ? p.angle : 0; markActive(); sfx.click(); }
+function selectTool(id) { ui.mode = 'tool'; ui.toolId = id; ui.linkFrom = null; markActive(); sfx.click(); }
+
+// ---- header buttons ----
+function wireButtons() {
+  const pauseBtn = document.getElementById('btn-pause');
+  pauseBtn.addEventListener('click', () => { ui.paused = !ui.paused; pauseBtn.textContent = ui.paused ? 'Resume' : 'Pause'; });
+  document.getElementById('btn-reset').addEventListener('click', () => { pushHistory(); setupChallenge(world, world.challenge); setGoalText(); });
+  document.getElementById('btn-clear').addEventListener('click', () => { pushHistory(); clearDynamic(world); setStatus('Yard cleared.'); });
+  document.getElementById('btn-undo').addEventListener('click', doUndo);
+  document.getElementById('btn-redo').addEventListener('click', doRedo);
+  document.getElementById('btn-save').addEventListener('click', () => { localStorage.setItem('tinkerfall-save', snapshot(world)); setStatus('Build saved.'); });
+  document.getElementById('btn-load').addEventListener('click', () => {
+    const s = localStorage.getItem('tinkerfall-save');
+    if (s && restore(world, s)) { setGoalText(); setStatus('Build loaded.'); } else setStatus('No saved build found.');
+  });
+  const soundBtn = document.getElementById('btn-sound');
+  soundBtn.addEventListener('click', () => { sfx.setSoundEnabled(!sfx.soundEnabled()); soundBtn.textContent = sfx.soundEnabled() ? 'Sound: on' : 'Sound: off'; });
+  document.getElementById('slowmo').addEventListener('change', (e) => { ui.slowmo = e.target.checked; });
+  document.getElementById('btn-launch').addEventListener('click', doLaunch);
+}
+function doLaunch() { if (launchCatapult(world)) sfx.launch(); else setStatus('Build a catapult first (one-click builds).'); }
+function doUndo() { if (!undoStack.length) return; redoStack.push(snapshot(world)); restore(world, undoStack.pop()); setGoalText(); }
+function doRedo() { if (!redoStack.length) return; undoStack.push(snapshot(world)); restore(world, redoStack.pop()); setGoalText(); }
+
+// ---- pointer handling ----
+function bodyAt(x, y) {
+  for (let i = world.bodies.length - 1; i >= 0; i--) {
+    const b = world.bodies[i];
+    if (b.kind === 'ground' || b.kind === 'wall') continue;
+    if (containsPoint(b, x, y)) return b;
+  }
+  return null;
+}
+function snapVal(v) { return ui.snap ? Math.round(v / GRID) * GRID : v; }
+function ghostValid(x, y, p, angle) {
+  const probe = { shape: p.shape, x, y, angle, w: p.w || 0, h: p.h || 0, r: p.r || 0, cos: Math.cos(angle), sin: Math.sin(angle) };
+  const pa = aabb(probe);
+  if (pa[0] < 0 || pa[2] > W || pa[1] < 0 || pa[3] > H) return false;
+  for (const b of world.bodies) {
+    if (b.kind === 'ground' || b.kind === 'wall') continue;
+    const ba = aabb(b);
+    if (!(pa[2] < ba[0] || ba[2] < pa[0] || pa[3] < ba[1] || ba[3] < pa[1])) return false;
+  }
+  return true;
+}
+
+function handleDown(x, y) {
+  if (ui.mode === 'part') {
+    const p = PARTS.find((v) => v.id === ui.partId);
+    const gx = snapVal(x), gy = snapVal(y);
+    if (ghostValid(gx, gy, p, ui.angle)) {
+      pushHistory();
+      spawnPart(world, ui.partId, gx, gy, ui.angle);
+      sfx.pop();
+      ui.drag = { painting: true };
+    } else setStatus('No room there — pick a clear spot.');
+    return;
+  }
+  const b = bodyAt(x, y);
+  if (ui.toolId === 'move') {
+    if (b && b.tnt && lightTNT(world, b)) { sfx.fuse(); setStatus('TNT lit — run!'); return; }
+    if (b && b.invMass > 0) { wake(b); ui.drag = { body: b, dx: b.x - x, dy: b.y - y, lx: x, ly: y, vx: 0, vy: 0 }; ui.selected = b; }
+  } else if (ui.toolId === 'weld' || ui.toolId === 'rope') {
+    if (!b) return;
+    if (!ui.linkFrom) { ui.linkFrom = b; ui.selected = b; setStatus('Now click the second part.'); }
+    else if (ui.linkFrom !== b) {
+      pushHistory();
+      world.joints.push(ui.toolId === 'weld' ? makeWeld(ui.linkFrom, b) : makeRope(ui.linkFrom, b));
+      ui.linkFrom = null; ui.selected = null; sfx.click();
+      setStatus(ui.toolId === 'weld' ? 'Welded.' : 'Roped.');
+    }
+  } else if (ui.toolId === 'pin') {
+    if (b) { pushHistory(); world.joints.push(makePin(b, x, y)); sfx.click(); setStatus('Pinned.'); }
+  } else if (ui.toolId === 'blast') {
+    pushHistory(); blast(world, x, y); sfx.boom();
+  } else if (ui.toolId === 'erase') {
+    if (b) { pushHistory(); eraseBody(b); sfx.pop(); }
+  }
+}
+function eraseBody(b) {
+  world.bodies = world.bodies.filter((o) => o !== b);
+  world.joints = world.joints.filter((j) => j.a !== b && j.b !== b);
+}
+function handleUp(x, y) {
+  if (ui.drag && ui.drag.body) {
+    const b = ui.drag.body;
+    b.vx = ui.drag.vx; b.vy = ui.drag.vy;
+    wake(b);
+  }
+  ui.drag = null;
+}
+
+function handleKey(key) {
+  if (key === 'p') { ui.paused = !ui.paused; document.getElementById('btn-pause').textContent = ui.paused ? 'Resume' : 'Pause'; return; }
+  if (key === 'l') { doLaunch(); return; }
+  if (key === 'g') { ui.snap = !ui.snap; setStatus(ui.snap ? 'Grid snap on.' : 'Grid snap off.'); return; }
+  if (key === 'r') ui.angle += Math.PI / 12;
+  else if (key === 'q') ui.angle -= Math.PI / 12;
+  else if (key === 'e') ui.angle += Math.PI / 12;
+  else if (key === 'x') { pushHistory(); blast(world, input.pointer.x, input.pointer.y); sfx.boom(); }
+  else if (key === 'f') selectTool('pin');
+  else if (key === 'delete' || key === 'backspace') selectTool('erase');
+  else if (/^[1-9]$/.test(key)) {
+    const n = parseInt(key, 10) - 1;
+    const all = [...PARTS.map((p) => ['part', p.id]), ...TOOLS.map((t) => ['tool', t.id])];
+    if (all[n]) { if (all[n][0] === 'part') selectPart(all[n][1]); else selectTool(all[n][1]); }
+  }
+}
+
+// ---- main loop ----
+let last = performance.now(), acc = 0, wasWon = false;
+function frame(now) {
+  requestAnimationFrame(frame);
+  let dt = Math.min(0.1, (now - last) / 1000); last = now;
+  if (input.wheelDelta) { ui.angle += input.wheelDelta * Math.PI / 24; input.wheelDelta = 0; }
+  for (const a of takeActions(input)) {
+    if (a.type === 'down') handleDown(a.x, a.y);
+    else if (a.type === 'rightdown') { const b = bodyAt(a.x, a.y); if (b) { pushHistory(); eraseBody(b); } }
+    else if (a.type === 'up') handleUp(a.x, a.y);
+    else if (a.type === 'key') handleKey(a.key);
+    else if (a.type === 'undo') doUndo();
+    else if (a.type === 'redo') doRedo();
+  }
+  // drag-paint placement + drag move
+  if (ui.drag && ui.drag.painting && input.pointer.down && ui.mode === 'part') {
+    const p = PARTS.find((v) => v.id === ui.partId);
+    const gx = snapVal(input.pointer.x), gy = snapVal(input.pointer.y);
+    if (ghostValid(gx, gy, p, ui.angle)) spawnPart(world, ui.partId, gx, gy, ui.angle);
+  }
+  if (ui.drag && ui.drag.body) {
+    const b = ui.drag.body;
+    const tx = input.pointer.x + ui.drag.dx, ty = input.pointer.y + ui.drag.dy;
+    ui.drag.vx = (tx - b.x) * 12; ui.drag.vy = (ty - b.y) * 12;
+    b.vx = ui.drag.vx; b.vy = ui.drag.vy; wake(b);
+  }
+  world.drive = (input.keys.has('d') ? 1 : 0) - (input.keys.has('a') ? 1 : 0);
+  if (world.drive !== 0) for (const b of world.bodies) if (b.motor) wake(b);
+  if (!ui.paused) {
+    acc += dt * (ui.slowmo ? 0.3 : 1);
+    while (acc >= STEP) {
+      stepWorld(world, STEP);
+      updateFuses(world, STEP, () => sfx.boom());
+      updateParticles(world, STEP);
+      acc -= STEP;
+    }
+    const stars = checkChallenge(world);
+    if (stars > 0 && !wasWon) { wasWon = true; sfx.win(); setStatus('Challenge complete! ★★★'); }
+    if (!world.won) wasWon = false;
+  }
+  // ghost
+  if (ui.mode === 'part') {
+    const p = PARTS.find((v) => v.id === ui.partId);
+    const gx = snapVal(input.pointer.x), gy = snapVal(input.pointer.y);
+    ui.ghost = { x: gx, y: gy, angle: ui.angle, shape: p.shape, w: p.w, h: p.h, r: p.r, valid: ghostValid(gx, gy, p, ui.angle) };
+  } else ui.ghost = null;
+  drawWorld(ctx, world, ui);
+}
+
+// ---- boot ----
+buildToolbar();
+wireButtons();
+setupChallenge(world, 'free');
+setGoalText();
+const shot = new URLSearchParams(location.search).get('shot');
+if (shot) stageShot(world, shot);
+requestAnimationFrame(frame);

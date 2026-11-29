@@ -1,73 +1,46 @@
-// The screenshot scenes behind ?shot=build|motion|collapse|result. Each one stages
-// real bodies in the real world and steps the real physics forward, so the frame is
-// what play actually looks like:
-//   build    — toolbar work: a half-built tower, a plank ghost about to be placed
-//   motion   — built parts in motion: catapult ball mid-flight, balls bouncing
-//   collapse — a tower mid-collapse with a TNT blast throwing crates
-//   result   — the finished construction: bridge + ball in bucket, cart at the flag
+// Tinkerfall Yard — deterministic screenshot scenes for ?shot= (v2).
+// shots.json maps: build -> 1-build-toolbar, motion -> 2-parts-in-motion,
+// collapse -> 3-collapse, result -> 4-construction-result.
+import { GROUND_Y } from './config.js';
+import { spawnPart, buildPreset, setupChallenge, blast } from './world.js';
+import { stepWorld, makeWeld } from './physics.js';
 
-import { FIELD, STEP } from './config.js';
+function settle(world, seconds) {
+  const n = Math.floor(seconds * 60);
+  for (let i = 0; i < n; i++) stepWorld(world, 1 / 60);
+}
 
-export function stageShot(name, world) {
-  const { state } = world;
-  const base = FIELD.groundY;
-
-  if (name === 'motion') {
-    world.setupChallenge('free');
-    world.presets.catapult();
-    const ball = state.bodies.find((b) => b.goalBall) || state.bodies.find((b) => b.kind === 'ball');
-    if (ball) { ball.x = 560; ball.y = 210; ball.vx = 540; ball.vy = -260; ball.va = 7; }
-    world.spawnPart('ball', 820, 160, 0, { vx: -160, vy: 40 });
-    world.spawnPart('crate', 880, 240, 0.5, { vx: 120, va: 2.4 });
-    world.spawnPart('plank', 760, 320, -0.7, { vx: 80, va: -3 });
-    for (let i = 0; i < 26; i++) world.step(STEP, null, 0);
-    state.message = 'Catapult away! Parts in motion.';
-    state.messageTimer = 99;
-    return { ghost: null };
+export function stageShot(world, name) {
+  const gy = GROUND_Y;
+  if (name === 'build') {
+    buildPreset(world, 'tower');
+    const plank = spawnPart(world, 'plank', 300, gy - 60, 0);
+    const w1 = spawnPart(world, 'wheel', 245, gy - 26, 0);
+    const w2 = spawnPart(world, 'wheel', 355, gy - 26, 0);
+    world.joints.push(makeWeld(plank, w1), makeWeld(plank, w2));
+    settle(world, 1.2);
+  } else if (name === 'motion') {
+    buildPreset(world, 'catapult');
+    settle(world, 0.5);
+    const ball = world.catapult.ball;
+    ball.x = 560; ball.y = 240; ball.vx = 420; ball.vy = -180;
+    spawnPart(world, 'crate', 820, 300, 0.6);
+    spawnPart(world, 'barrel', 920, 380, -0.4);
+    settle(world, 0.25);
+  } else if (name === 'collapse') {
+    buildPreset(world, 'castle');
+    settle(world, 1);
+    blast(world, 640, gy - 60);
+    settle(world, 0.45);
+  } else if (name === 'result') {
+    setupChallenge(world, 'bridge');
+    spawnPart(world, 'beam', 640, gy - 12, 0);
+    const ball = world.bodies.find((b) => b.kind === 'ball');
+    if (ball && world.bucket) { ball.x = world.bucket.x; ball.y = world.bucket.y - 10; ball.vx = 0; ball.vy = 0; }
+    spawnPart(world, 'crate', 180, gy - 22, 0);
+    spawnPart(world, 'crate', 180, gy - 67, 0);
+    settle(world, 1.2);
+    world.won = true; world.stars = 3;
   }
-
-  if (name === 'collapse') {
-    world.setupChallenge('free');
-    world.presets.castle();
-    world.presets.tower();
-    for (let i = 0; i < 90; i++) world.step(STEP, null, 0);
-    const tnt = state.bodies.find((b) => b.kind === 'tnt');
-    if (tnt) world.explode(tnt.x, tnt.y, 260, 34);
-    // Shove the tower sideways so it is caught mid-topple.
-    for (const b of state.bodies) {
-      if (b.kind === 'crate' && b.x < 460 && b.y < base - 120) { b.vx += 210; b.va += 1.6; }
-    }
-    for (let i = 0; i < 14; i++) world.step(STEP, null, 0);
-    state.message = 'Demolition! The castle comes down.';
-    state.messageTimer = 99;
-    return { ghost: null };
-  }
-
-  if (name === 'result') {
-    world.setupChallenge('bridge');
-    world.presets.bridge();
-    world.presets.cart();
-    const ball = state.bodies.find((b) => b.goalBall);
-    if (ball) { ball.x = 1105; ball.y = 610; ball.vx = 0; ball.vy = 0; }
-    for (let i = 0; i < 120; i++) world.step(STEP, null, 0);
-    state.won = true;
-    state.stars = 3;
-    state.score = 100;
-    state.message = 'Challenge complete! ★★★  Bridge held, ball in the bucket.';
-    state.messageTimer = 99;
-    return { ghost: null };
-  }
-
-  // build (default): a tower half stacked, cart beside it, plank ghost in hand.
-  world.setupChallenge('tower');
-  world.presets.tower();
-  world.presets.cart();
-  for (let i = 0; i < 110; i++) world.step(STEP, null, 0);
-  state.message = 'Placing a plank — R rotates, G snaps to grid.';
-  state.messageTimer = 99;
-  const ghost = {
-    kind: 'plank', material: 'wood', shape: 'box', w: 150, h: 18, r: 0,
-    x: 470, y: 300, angle: -0.18, hitFlash: 0, fuse: -1, pinned: false,
-  };
-  return { ghost, ghostOk: true };
+  return world;
 }

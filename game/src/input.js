@@ -1,87 +1,43 @@
-// Keyboard and pointer input. Held keys give the motor drive direction; one-shot
-// presses (pause, rotate, undo, tools…) are queued as named actions and taken once
-// by the loop, so a press between two frames is never lost and never counted twice.
-// Pointer events carry canvas coordinates already converted to yard coordinates.
+// Tinkerfall Yard — keyboard + pointer input, queued one-shot actions (v2).
+import { W, H } from './config.js';
 
-export function createInput(canvas, toWorld) {
-  const held = new Set();
-  const actions = [];
-  const pointer = {
-    x: 640, y: 360, down: false, rightDown: false,
-    justDown: false, justRight: false, moved: false,
+export function makeInput(canvas) {
+  const input = {
+    keys: new Set(), actions: [],
+    pointer: { x: W / 2, y: H / 2, down: false, rightDown: false },
+    wheelDelta: 0,
   };
-
-  function queue(name) { actions.push(name); }
-
-  window.addEventListener('keydown', (event) => {
-    const code = event.code;
-    if (event.ctrlKey || event.metaKey) {
-      if (code === 'KeyZ') { queue(event.shiftKey ? 'redo' : 'undo'); event.preventDefault(); }
-      if (code === 'KeyY') { queue('redo'); event.preventDefault(); }
-      if (code === 'KeyS') { queue('save'); event.preventDefault(); }
-      return;
-    }
-    held.add(code);
-    if (event.repeat) return;
-    if (code === 'KeyP' || code === 'Space') queue('pause');
-    else if (code === 'KeyR') queue('rotate');
-    else if (code === 'KeyQ') queue('rotate-left');
-    else if (code === 'KeyE') queue('rotate-right');
-    else if (code === 'KeyG') queue('snap');
-    else if (code === 'KeyL') queue('launch');
-    else if (code === 'KeyX') queue('blast-here');
-    else if (code === 'KeyF') queue('pin-here');
-    else if (code === 'KeyM') queue('mute');
-    else if (code === 'Delete' || code === 'Backspace') queue('erase-here');
-    else if (code === 'Escape') queue('cancel');
-    else if (/^Digit[0-9]$/.test(code)) queue('tool-' + code.slice(5));
-    else return;
-    event.preventDefault();
-  });
-
-  window.addEventListener('keyup', (event) => held.delete(event.code));
-  window.addEventListener('blur', () => held.clear());
-
-  function updatePointer(event) {
-    const p = toWorld(event.clientX, event.clientY);
-    pointer.x = p.x; pointer.y = p.y; pointer.moved = true;
+  function toWorld(e) {
+    const r = canvas.getBoundingClientRect();
+    return { x: (e.clientX - r.left) * (W / r.width), y: (e.clientY - r.top) * (H / r.height) };
   }
-
-  canvas.addEventListener('pointermove', updatePointer);
-  canvas.addEventListener('pointerdown', (event) => {
-    updatePointer(event);
-    canvas.setPointerCapture(event.pointerId);
-    if (event.button === 2) { pointer.rightDown = true; pointer.justRight = true; }
-    else { pointer.down = true; pointer.justDown = true; }
+  canvas.addEventListener('pointermove', (e) => {
+    const p = toWorld(e); input.pointer.x = p.x; input.pointer.y = p.y;
   });
-  canvas.addEventListener('pointerup', (event) => {
-    if (event.button === 2) pointer.rightDown = false;
-    else pointer.down = false;
+  canvas.addEventListener('pointerdown', (e) => {
+    const p = toWorld(e); input.pointer.x = p.x; input.pointer.y = p.y;
+    if (e.button === 2) { input.pointer.rightDown = true; input.actions.push({ type: 'rightdown', x: p.x, y: p.y }); }
+    else { input.pointer.down = true; input.actions.push({ type: 'down', x: p.x, y: p.y }); }
+    canvas.setPointerCapture(e.pointerId);
   });
-  canvas.addEventListener('contextmenu', (event) => event.preventDefault());
-  canvas.addEventListener('wheel', (event) => {
-    event.preventDefault();
-    queue(event.deltaY > 0 ? 'rotate-right' : 'rotate-left');
-  }, { passive: false });
+  canvas.addEventListener('pointerup', (e) => {
+    const p = toWorld(e);
+    if (e.button === 2) input.pointer.rightDown = false;
+    else { input.pointer.down = false; input.actions.push({ type: 'up', x: p.x, y: p.y }); }
+  });
+  canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+  canvas.addEventListener('wheel', (e) => { e.preventDefault(); input.wheelDelta += Math.sign(e.deltaY); }, { passive: false });
+  window.addEventListener('keydown', (e) => {
+    const k = e.key.toLowerCase();
+    if ((e.ctrlKey || e.metaKey) && k === 'z') { input.actions.push({ type: e.shiftKey ? 'redo' : 'undo' }); e.preventDefault(); return; }
+    if ((e.ctrlKey || e.metaKey) && k === 'y') { input.actions.push({ type: 'redo' }); e.preventDefault(); return; }
+    input.keys.add(k);
+    input.actions.push({ type: 'key', key: k });
+  });
+  window.addEventListener('keyup', (e) => input.keys.delete(e.key.toLowerCase()));
+  return input;
+}
 
-  return {
-    pointer,
-    /** -1 for A/←, 1 for D/→, 0 for neither or both. Drives motor wheels. */
-    drive() {
-      const left = held.has('KeyA') || held.has('ArrowLeft');
-      const right = held.has('KeyD') || held.has('ArrowRight');
-      return (right ? 1 : 0) - (left ? 1 : 0);
-    },
-    takeActions() {
-      const taken = actions.slice();
-      actions.length = 0;
-      return taken;
-    },
-    /** Clear per-frame pointer edges after the loop has read them. */
-    endFrame() {
-      pointer.justDown = false;
-      pointer.justRight = false;
-      pointer.moved = false;
-    },
-  };
+export function takeActions(input) {
+  const a = input.actions; input.actions = []; return a;
 }
